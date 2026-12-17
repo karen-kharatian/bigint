@@ -19,11 +19,7 @@
 - 48 functions
 
 ## Usage
-Copy `bigint.h` and `bigint.cpp` into your project, include the header and compile both files with a C++17 (or newer) compiler:
-
-``` bash
-g++ -std=c++17 -O2 main.cpp bigint.cpp -o main
-```
+Copy `bigint.h` and `bigint.cpp` into your project, include the header and compile both files with a C++17 (or newer) compiler.
 
 Quick start:
 
