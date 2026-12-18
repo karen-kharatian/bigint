@@ -657,4 +657,4 @@ Division is quadratic and multiplication is Karatsuba, so operations on numbers 
 Larger divisions dominate the cost of `ISqrt`, so very large square roots remain the slowest operation. Objects share no global state, so independent objects can be used from different threads.
 
 ## License
-Released under the MIT License. See the header of `bigint.h` for the full text.
+Released under the MIT License.
