@@ -11,12 +11,14 @@
 ## Features
 - Arbitrarily large integers (`BigInt`), limited only by available memory
 - Exact rational numbers (`BigFrac`), always kept in lowest terms
-- Fast: numbers are stored in base 10^9 limbs, with Karatsuba multiplication and Knuth long division
+- Fast: numbers are stored in base 10^9 limbs, with Karatsuba multiplication, Knuth long division, Lehmer's GCD and sieve-based binomial coefficients
 - Natural syntax: all the usual operators, plus Mathematica-style named functions (`Factorial`, `GCD`, `Fibonacci`, ...)
-- Implicit conversion from built-in integer types (`BigInt x = 42;`)
+- Implicit conversion from built-in integer types (`BigInt x = 42;`) and explicit, range-checked conversion back (`static_cast<long long>(x)`, `static_cast<double>(x)`)
+- Mixed arithmetic and comparisons between `BigFrac` and integers (`x + 1`, `2 * x`, `x < 5`)
+- Number theory: `IsPrime` (Miller-Rabin), `ExtendedGCD`, `ModInverse`, `PowMod`, `GCD`, `LCM`
 - Clear error handling with standard exceptions
 - Minimalistic and easy to integrate, no external dependencies, no global state
-- 48 functions
+- 60 functions
 
 ## Usage
 Copy `bigint.h` and `bigint.cpp` into your project, include the header and compile both files with a C++17 (or newer) compiler.
@@ -98,6 +100,7 @@ int main()
     std::cout << c << std::endl;              // -1 / 2
     std::cout << BigInt("100") << std::endl;  // 100
     std::cout << BigFrac(2, 7) << std::endl;  // 2 / 7
+    std::cout << BigFrac(6, 3) << std::endl;  // 2 (whole numbers are printed without " / 1")
 
     std::istringstream in("-00042 foo");
     BigInt x;
@@ -106,6 +109,8 @@ int main()
 }
 ```
 If the token read by `operator>>` is not a valid integer, the stream's `failbit` is set and the value is left unchanged.
+
+A `BigFrac` whose value is a whole number is printed as just the numerator (`2`, not `2 / 1`); `BigFrac::to_string()` follows the same rule.
 
 ## Getting the values of member variables
 ```c++
@@ -126,6 +131,12 @@ const BigInt& get_numerator() const
 ```c++
 const BigInt& get_denominator() const
 ```
+```c++
+bool is_integer() const         // BigFrac only: true if the denominator is 1
+```
+```c++
+std::string to_string() const   // BigFrac: "n" for whole numbers, otherwise "n / d"
+```
 ### Example
 ``` c++
 #include <iostream>
@@ -143,11 +154,49 @@ int main()
     BigFrac b(3, 7);
     BigInt num = b.get_numerator();     // num = 3
     BigInt den = b.get_denominator();   // den = 7
+    bool whole = b.is_integer();        // whole = false
+    std::string frac = b.to_string();   // frac = "3 / 7"
 
     std::cout << value << ' ' << text << ' ' << sign << ' ' << zero << ' ' << num << ' ' << den << '\n';
 }
 ```
 Note that `get_value()` and `to_string()` build a new string on every call (the number itself is not stored as text), so store the result if you need it more than once.
+
+## Converting to built-in types
+Conversions out of `BigInt` are always `explicit`. Integer conversions are range-checked: if the value does not fit in the target type, `std::overflow_error` is thrown instead of silently wrapping around. Use `fits<T>()` to test first.
+
+``` c++
+#include <iostream>
+#include <stdexcept>
+#include "bigint.h"
+
+int main()
+{
+    BigInt a("123456789012345678901234567890");
+    BigInt b(-42);
+
+    std::cout << a.fits<long long>() << '\n';          // 0
+    std::cout << b.fits<long long>() << '\n';          // 1
+    std::cout << b.fits<unsigned>() << '\n';           // 0, a negative number never fits an unsigned type
+
+    long long v = static_cast<long long>(b);           // -42
+    unsigned long long u = static_cast<unsigned long long>(BigInt("18446744073709551615"));   // the maximum value fits
+
+    try
+    {
+        int i = static_cast<int>(a);                   // does not fit
+    }
+    catch (const std::overflow_error& e)
+    {
+        std::cout << e.what() << '\n';
+    }
+
+    double d = static_cast<double>(a);                 // 1.2345678901234568e+29
+    double e = a.to_double();                          // the same thing, as a named function
+    double f = static_cast<double>(BigFrac(1, 3));     // 0.3333333333333333
+}
+```
+`to_double()` is accurate to within a few units in the last place (it is not guaranteed to be correctly rounded) and returns plus or minus infinity if the magnitude is too large for a `double`. `BigFrac` has the same `to_double()` and `explicit operator double`; it works for fractions of any size, even when the numerator and the denominator are both far beyond the range of a `double`.
 
 ## Overloaded operators for basic operations
 Operators `+`, `-` (both binary and unary), `*`, `/`, `%`, and `^` are overloaded for convenience. However, alternative representations are also provided: `Add`, `Subtract`, `Minus`, `Multiply`, `Divide`, `Remainder`, and `Pow`.
@@ -165,8 +214,21 @@ Operators `+`, `-` (both binary and unary), `*`, `/`, `%`, and `^` are overloade
 | `==` `!=` `<` `>` `<=` `>=` | yes | yes |
 | `<<` (output) | yes | yes |
 | `>>` (input) | yes | no |
+| mixed with an integer or `BigInt`: `+` `-` `*` `/`, `==` `!=` `<` `>` `<=` `>=`, `+=` `-=` `*=` `/=` | (implicit conversion) | yes |
 
-Because `BigInt` converts implicitly from integers, mixed expressions such as `x + 1`, `2 * x` or `x == 0` work as expected.
+Because `BigInt` converts implicitly from integers, mixed expressions such as `x + 1`, `2 * x` or `x == 0` work as expected. `BigFrac` can be mixed with built-in integers and with `BigInt` in the same way, with the integer on either side:
+
+``` c++
+BigFrac h(3, 4);
+std::cout << h + 1 << '\n';        // 7 / 4
+std::cout << 2 * h << '\n';        // 3 / 2
+std::cout << 1 - h << '\n';        // 1 / 4
+std::cout << 3 / h << '\n';        // 4
+std::cout << (h < 1) << '\n';      // 1
+h += BigInt(2);                    // h is now 11 / 4
+h *= 4;                            // h is now 11
+```
+A `BigFrac` itself is still created with an explicit constructor, so `BigFrac f = 1;` does not compile; write `BigFrac f(1);`. Dividing by an integer zero throws `std::runtime_error`, just like dividing by a zero fraction.
 
 ``` c++
 #include <iostream>
@@ -276,7 +338,7 @@ BigInt Factorial(const int)
 Factorial(25);   // 15511210043330985984000000
 ```
 #### GCD
-Greatest common divisor, always non-negative. `GCD(0, 0)` is `0`.
+Greatest common divisor, always non-negative. `GCD(0, 0)` is `0`. Uses Lehmer's algorithm, which is dramatically faster than plain Euclid on numbers with thousands of digits.
 ```c++
 BigInt GCD(const BigInt&, const BigInt&)
 ```
@@ -292,7 +354,7 @@ BigInt LCM(const BigInt&, const BigInt&)
 LCM(BigInt(-4), BigInt(6));   // 12
 ```
 #### ISqrt
-Integer square root: the largest integer `r` such that `r * r <= x`. Throws `std::domain_error` for a negative argument.
+Integer square root: the largest integer `r` such that `r * r <= x`. Newton's method with precision doubling (the root of the top half of the number seeds the full-size iteration). Throws `std::domain_error` for a negative argument.
 ```c++
 BigInt ISqrt(const BigInt&)
 ```
@@ -309,7 +371,7 @@ BigInt Fibonacci(const int)
 Fibonacci(100);  // 354224848179261915075
 ```
 #### Binomial
-Binomial coefficient "n choose k". Returns `0` if `n < 0`, `k < 0` or `k > n`.
+Binomial coefficient "n choose k". Returns `0` if `n < 0`, `k < 0` or `k > n`. Small `k` uses the multiplicative formula; otherwise the coefficient is assembled from its prime factorization (sieve plus a product tree), which needs roughly `n / 16` bytes of temporary memory.
 ```c++
 BigInt Binomial(const int, const int)
 ```
@@ -333,7 +395,7 @@ std::size_t IntegerLength(const BigInt&)
 IntegerLength(Factorial(100));   // 158
 ```
 #### Approx
-Returns a short scientific-notation approximation using the first `n` significant digits (default `10`). The digits are truncated, not rounded, and trailing zeros are removed. `n` is clamped to the range `[1, IntegerLength(x)]`.
+Returns a short scientific-notation approximation with `n` significant digits (default `10`), rounded half up. Trailing zeros are removed. `n` is at least `1`; if `n` is not smaller than `IntegerLength(x)`, all digits are shown.
 ```c++
 std::string Approx(const BigInt&, const std::size_t = 10ull)
 ```
@@ -341,6 +403,39 @@ std::string Approx(const BigInt&, const std::size_t = 10ull)
 Approx(Factorial(30));         // "2.652528598 x 10 ^ 32"
 Approx(Factorial(30), 3);      // "2.65 x 10 ^ 32"
 Approx(BigInt(-1200));         // "-1.2 x 10 ^ 3"
+Approx(BigInt(12399), 3);      // "1.24 x 10 ^ 4"
+Approx(BigInt(99999), 2);      // "1 x 10 ^ 5"
+```
+### Number theory
+#### IsPrime
+Miller-Rabin primality test built on `PowMod`. Returns `false` for `n < 2` (negative numbers are not prime). The answer is exact for every `n` below 3.3 * 10^24 (13 fixed prime bases); above that bound 25 prime bases are used, so a composite number can only be reported as prime if it was specially constructed to fool them.
+```c++
+bool IsPrime(const BigInt&)
+```
+``` c++
+IsPrime(97);                                      // true
+IsPrime(3215031751_bi);                           // false (a strong pseudoprime to bases 2, 3, 5 and 7)
+IsPrime("170141183460469231731687303715884105727"_bi);   // true, 2^127 - 1
+```
+#### ExtendedGCD
+Returns `g = gcd(|a|, |b|)` together with Bezout coefficients `x` and `y` such that `a * x + b * y == g`. Works for negative arguments and for zero.
+```c++
+struct ExtendedGCDResult { BigInt g, x, y; };
+ExtendedGCDResult ExtendedGCD(const BigInt&, const BigInt&)
+```
+``` c++
+ExtendedGCDResult r = ExtendedGCD(240, 46);
+// r.g = 2, r.x = -9, r.y = 47   (240 * -9 + 46 * 47 == 2)
+```
+#### ModInverse
+The modular inverse: the number `x` in `[0, m)` with `a * x == 1 (mod m)`. Throws `std::domain_error` if `m <= 0` or if `gcd(a, m) != 1`, because then no inverse exists.
+```c++
+BigInt ModInverse(const BigInt& a, const BigInt& m)
+```
+``` c++
+ModInverse(3, 11);                 // 4, because 3 * 4 = 12 = 1 (mod 11)
+ModInverse(-3, 11);                // 7
+ModInverse(4, 8);                  // throws std::domain_error
 ```
 ### Comparison of numbers
 #### EqualQ ==
@@ -409,15 +504,45 @@ BigFrac Harmonic(const int)
 ``` c++
 Harmonic(10);   // 7381 / 2520
 ```
-#### Approx
-Returns the value in scientific notation with about 16 significant digits (the result is truncated to double precision of the leading digits, so it works for fractions of any size).
+#### Floor
+The greatest integer not larger than the fraction.
 ```c++
-std::string Approx(const BigFrac&)
+BigInt Floor(const BigFrac&)
+```
+#### Ceiling
+The least integer not smaller than the fraction.
+```c++
+BigInt Ceiling(const BigFrac&)
+```
+#### Truncate
+Rounds toward zero.
+```c++
+BigInt Truncate(const BigFrac&)
+```
+#### Round
+The nearest integer; exact halves go to the even neighbor (like Mathematica's `Round`).
+```c++
+BigInt Round(const BigFrac&)
 ```
 ``` c++
-Approx(BigFrac(1, 3));      // "3.333333333333333 x 10 ^ -1"
-Approx(BigFrac(-22, 7));    // "-3.142857142857143 x 10 ^ 0"
-Approx(BigFrac());          // "0"
+Floor(BigFrac(-7, 2));      // -4
+Ceiling(BigFrac(-7, 2));    // -3
+Truncate(BigFrac(-7, 2));   // -3
+Round(BigFrac(5, 2));       // 2
+Round(BigFrac(7, 2));       // 4
+Round(BigFrac(-5, 2));      // -2
+Round(BigFrac(10, 3));      // 3
+```
+#### Approx
+Returns the value in scientific notation with `digits` significant digits (default `16`), correctly rounded half up. The digits are computed with exact integer arithmetic, so the result is right for fractions of any size and does not depend on the locale.
+```c++
+std::string Approx(const BigFrac&, const std::size_t digits = 16)
+```
+``` c++
+Approx(BigFrac(2, 3));       // "6.666666666666667 x 10 ^ -1"
+Approx(BigFrac(1, 3), 5);    // "3.3333 x 10 ^ -1"
+Approx(BigFrac(-22, 7));     // "-3.142857142857143 x 10 ^ 0"
+Approx(BigFrac());           // "0"
 ```
 ### Comparison of fractions
 #### EqualQ ==
@@ -451,8 +576,9 @@ All errors are reported with standard exceptions, so a single `catch (const std:
 | Situation | Exception |
 |---|---|
 | A string is not a valid integer | `std::invalid_argument` |
-| Division or remainder by zero, a fraction with a zero denominator, zero to a negative power (`BigFrac`) | `std::runtime_error` |
-| `0^0`, a negative exponent (`BigInt`), `Factorial`, `Fibonacci`, `ISqrt`, `Harmonic` of a negative number, invalid `PowMod` arguments | `std::domain_error` |
+| Converting a `BigInt` to a built-in integer type that is too small for it | `std::overflow_error` |
+| Division or remainder by zero (also `BigFrac / 0`), a fraction with a zero denominator, zero to a negative power (`BigFrac`) | `std::runtime_error` |
+| `0^0`, a negative exponent (`BigInt`), `Factorial`, `Fibonacci`, `ISqrt`, `Harmonic` of a negative number, invalid `PowMod` arguments, `ModInverse` with a modulus `<= 0` or a value that has no inverse | `std::domain_error` |
 
 ``` c++
 #include <iostream>
@@ -492,12 +618,17 @@ int main()
 | `Pow`, `PowMod` | square-and-multiply |
 | `Factorial` | balanced product tree |
 | `Fibonacci` | fast doubling |
-| `Binomial` | multiplicative formula with exact small divisions |
-| `ISqrt` | Newton's method with a close starting guess |
+| `Binomial` | multiplicative formula for small `k`, otherwise prime factorization (sieve and product tree) |
+| `ISqrt` | Newton's method with precision doubling |
 | `Harmonic` | binary splitting, a single reduction at the end |
-| `GCD` | Euclid's algorithm on top of fast division |
+| `GCD`, `LCM`, `BigFrac` reduction | Lehmer's algorithm (many Euclid steps per pass over the digits) |
+| `ExtendedGCD`, `ModInverse` | Euclid's algorithm with cofactors |
+| `IsPrime` | trial division by small primes, then Miller-Rabin on top of `PowMod` |
+| `Approx` | exact integer scaling and one division; only the leading digits are formatted |
 
-Multiplication and division are quadratic (with Karatsuba for large operands), so operations on numbers with many hundreds of thousands of digits can take seconds. Objects share no global state, so independent objects can be used from different threads.
+Division is quadratic and multiplication is Karatsuba, so operations on numbers with many hundreds of thousands of digits can take seconds. 
+
+Larger divisions dominate the cost of `ISqrt`, so very large square roots remain the slowest operation. Objects share no global state, so independent objects can be used from different threads.
 
 ## License
 Released under the MIT License. See the header of `bigint.h` for the full text.
