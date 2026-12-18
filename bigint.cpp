@@ -29,7 +29,9 @@
 #include "bigint.h"
 
 #include <algorithm>
+#include <cmath>
 #include <istream>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
@@ -295,6 +297,210 @@ namespace
         p = p1 * q2 + p2 * q1;
         q = q1 * q2;
     }
+    // ------------------------------------------------------------ Lehmer GCD ----
+
+    constexpr std::int64_t BASE64 = 1000000000;
+    constexpr std::int64_t LEHMER_LIMIT = 2000000000;   // bound on the cofactors, keeps all products in int64
+
+    std::size_t limbDigits(std::uint32_t v)
+    {
+        std::size_t n = 0;
+        for (; v; v /= 10) ++n;
+        return n;
+    }
+
+    // The 18 leading decimal digits of m, read from limbs n-1, n-2, n-3 (limbs past the end are 0).
+    // L1 is the digit count of limb n-1 of the larger operand, so both operands are cut at the same position.
+    std::int64_t leading18(const Mag& m, std::size_t n, std::size_t L1)
+    {
+        auto limb = [&m](std::size_t i) -> std::uint64_t { return i < m.size() ? m[i] : 0; };
+        std::uint64_t lowDiv = 1, highMul = 1;
+        for (std::size_t i = 0; i < L1; ++i) lowDiv *= 10;
+        for (std::size_t i = L1; i < 18; ++i) highMul *= 10;
+        return static_cast<std::int64_t>(limb(n - 1) * highMul + (limb(n - 2) * BASE + limb(n - 3)) / lowDiv);
+    }
+
+    // p*a + q*b, where p and q have opposite signs and the result is known to be in [0, a].
+    Mag lehmerCombine(const Mag& a, const Mag& b, std::int64_t p, std::int64_t q)
+    {
+        Mag r(a.size());
+        std::int64_t carry = 0;
+        for (std::size_t i = 0; i < a.size(); ++i)
+        {
+            const std::int64_t bi = i < b.size() ? static_cast<std::int64_t>(b[i]) : 0;
+            const std::int64_t cur = p * static_cast<std::int64_t>(a[i]) + q * bi + carry;   // |cur| < 4.1e18
+            std::int64_t c = cur / BASE64;
+            std::int64_t rem = cur % BASE64;
+            if (rem < 0) { rem += BASE64; --c; }
+            r[i] = static_cast<std::uint32_t>(rem);
+            carry = c;
+        }
+        trim(r);
+        return r;
+    }
+
+    std::uint64_t smallToU64(const Mag& m)   // at most 2 limbs
+    {
+        std::uint64_t v = 0;
+        for (std::size_t i = m.size(); i-- > 0;) v = v * BASE + m[i];
+        return v;
+    }
+
+    // Lehmer's algorithm: simulate many Euclid steps on the 18 leading digits, then apply the
+    // accumulated 2x2 matrix to the full numbers in one linear pass.
+    Mag gcdMag(Mag a, Mag b)
+    {
+        if (cmpMag(a, b) < 0) a.swap(b);
+        Mag q, r;
+        while (b.size() > 2)
+        {
+            const std::size_t n = a.size();   // >= b.size() >= 3
+            const std::size_t L1 = limbDigits(a[n - 1]);
+            std::int64_t x = leading18(a, n, L1), y = leading18(b, n, L1);
+            std::int64_t A = 1, B = 0, C = 0, D = 1;
+            for (;;)
+            {
+                const std::int64_t d1 = y + C, d2 = y + D;
+                if (d1 <= 0 || d2 <= 0) break;
+                const std::int64_t n1 = x + A, n2 = x + B;
+                if (n1 < 0 || n2 < 0) break;
+                const std::int64_t quot = n1 / d1;
+                if (quot != n2 / d2 || quot > LEHMER_LIMIT) break;   // quotient not certain / too big for a cofactor
+                const std::int64_t tA = A - quot * C, tB = B - quot * D, tx = x - quot * y;
+                if (tx < 0 || tA > LEHMER_LIMIT || tA < -LEHMER_LIMIT || tB > LEHMER_LIMIT || tB < -LEHMER_LIMIT) break;
+                A = C; C = tA;
+                B = D; D = tB;
+                x = y; y = tx;
+            }
+            if (B == 0)
+            {
+                // No certain step could be simulated: do one exact division instead.
+                divModMag(a, b, q, r);
+                a = std::move(b);
+                b = std::move(r);
+            }
+            else
+            {
+                Mag na = lehmerCombine(a, b, A, B);
+                Mag nb = lehmerCombine(a, b, C, D);
+                a = std::move(na);
+                b = std::move(nb);
+            }
+        }
+        if (b.empty()) return a;
+        divModMag(a, b, q, r);   // b has one or two limbs now, so both values fit in 64 bits afterwards
+        std::uint64_t u = smallToU64(b), v = smallToU64(r);
+        while (v) { const std::uint64_t t = u % v; u = v; v = t; }
+        return fromU64(u);
+    }
+
+    // ------------------------------------------------------ decimal helpers ----
+
+    // The first `count` decimal digits of a non-zero magnitude (fewer if it is shorter).
+    std::string topDigits(const Mag& m, std::size_t count)
+    {
+        std::string s = std::to_string(m.back());
+        char buf[9];
+        for (std::size_t i = m.size() - 1; i-- > 0 && s.size() < count;)
+        {
+            std::uint32_t v = m[i];
+            for (int k = 8; k >= 0; --k) { buf[k] = static_cast<char>('0' + v % 10); v /= 10; }
+            s.append(buf, 9);
+        }
+        if (s.size() > count) s.resize(count);
+        return s;
+    }
+
+    // Rounds a digit string (longer than `keep`) to `keep` digits, half up.
+    // Returns true if the rounding carried into a new leading digit (the string is then "100...0").
+    bool roundDigits(std::string& d, std::size_t keep)
+    {
+        const bool up = d[keep] >= '5';
+        d.resize(keep);
+        if (!up) return false;
+        for (std::size_t i = keep; i-- > 0;)
+        {
+            if (d[i] == '9') d[i] = '0';
+            else { ++d[i]; return false; }
+        }
+        d[0] = '1';   // all digits were 9
+        return true;
+    }
+
+    // d.ddd x 10 ^ e, without trailing zeros in the mantissa.
+    std::string formatSci(bool negative, std::string d, long long exponent)
+    {
+        const std::size_t last = d.find_last_not_of('0');
+        if (last == std::string::npos) d = "0"; else d.erase(last + 1);
+        if (d.size() > 1) d.insert(1, 1, '.');
+        return (negative ? "-" : "") + d + " x 10 ^ " + std::to_string(exponent);
+    }
+
+    BigInt pow10Big(std::size_t k)
+    {
+        return BigInt(std::string("1") + std::string(k, '0'));
+    }
+
+    // m * 10^e without intermediate overflow/underflow where the result is representable.
+    double scale10(double m, long long e)
+    {
+        e = std::max<long long>(-700, std::min<long long>(700, e));
+        const long long h = e / 2;
+        return m * std::pow(10.0, static_cast<double>(h)) * std::pow(10.0, static_cast<double>(e - h));
+    }
+
+    // Value of a string of at most 17 digits; shift = how many decimal places were cut off.
+    double leadingDouble(const std::string& all, long long& shift)
+    {
+        const std::size_t used = std::min<std::size_t>(all.size(), 17);
+        std::uint64_t v = 0;
+        for (std::size_t i = 0; i < used; ++i) v = v * 10 + static_cast<std::uint64_t>(all[i] - '0');
+        shift = static_cast<long long>(all.size() - used);
+        return static_cast<double>(v);
+    }
+
+    // Binomial coefficient through the prime factorisation of n! / (k! (n-k)!).
+    Mag binomialBySieve(std::size_t n, std::size_t k)
+    {
+        // Sieve of Eratosthenes over the odd numbers: index i stands for 2i+1.
+        std::vector<bool> composite((n + 1) / 2, false);
+        for (std::size_t m = 3; m * m <= n; m += 2)
+            if (!composite[m >> 1])
+                for (std::size_t j = m * m; j <= n; j += 2 * m) composite[j >> 1] = true;
+
+        std::vector<Mag> leaves;
+        std::uint64_t acc = 1;
+        auto push = [&](std::uint64_t f)
+        {
+            if (acc > std::numeric_limits<std::uint64_t>::max() / f) { leaves.push_back(fromU64(acc)); acc = 1; }
+            acc *= f;
+        };
+        auto addPrime = [&](std::uint64_t p)
+        {
+            // Kummer / Legendre: exponent of p in C(n, k).
+            unsigned long long e = 0;
+            for (unsigned long long pk = p; pk <= n; pk *= p) e += n / pk - k / pk - (n - k) / pk;
+            for (; e; --e) push(p);
+        };
+        addPrime(2);
+        for (std::size_t i = 1; 2 * i + 1 <= n; ++i)
+            if (!composite[i]) addPrime(2 * i + 1);
+        if (acc > 1) leaves.push_back(fromU64(acc));
+
+        // Balanced product tree.
+        struct Tree
+        {
+            static Mag prod(std::vector<Mag>& v, std::size_t lo, std::size_t hi)
+            {
+                if (hi - lo == 1) return std::move(v[lo]);
+                const std::size_t mid = lo + (hi - lo) / 2;
+                Mag left = prod(v, lo, mid);
+                return mulMag(left, prod(v, mid, hi));
+            }
+        };
+        if (leaves.empty()) return fromU64(1);
+        return Tree::prod(leaves, 0, leaves.size());
+    }
 } // namespace
 
 // ---------------------------------------------------------------- BigInt ----
@@ -388,6 +594,34 @@ std::string BigInt::to_string() const
 }
 
 bool BigInt::get_sign() const { return sign; }
+
+bool BigInt::magnitude_u64(unsigned long long& out) const
+{
+    constexpr unsigned long long MAXV = std::numeric_limits<unsigned long long>::max();
+    unsigned long long v = 0;
+    for (std::size_t i = mag.size(); i-- > 0;)
+    {
+        if (v > (MAXV - mag[i]) / BASE) return false;
+        v = v * BASE + mag[i];
+    }
+    out = v;
+    return true;
+}
+
+void BigInt::throw_overflow()
+{
+    throw std::overflow_error("BigInt value does not fit in the target type");
+}
+
+double BigInt::to_double() const
+{
+    if (mag.empty()) return 0.0;
+    const std::string top = topDigits(mag, 17);
+    long long unused = 0;
+    const double lead = leadingDouble(top, unused);
+    const double v = scale10(lead, static_cast<long long>(IntegerLength(*this)) - static_cast<long long>(top.size()));
+    return sign ? -v : v;
+}
 
 BigInt& BigInt::operator+=(const BigInt& x) { add_signed(x, x.sign); return *this; }
 BigInt& BigInt::operator-=(const BigInt& x) { add_signed(x, !x.sign); return *this; }
@@ -507,15 +741,8 @@ BigInt Factorial(const int n)
 
 BigInt GCD(const BigInt& x, const BigInt& y)
 {
-    Mag a = x.mag, b = y.mag, q, r;
-    while (!b.empty())
-    {
-        divModMag(a, b, q, r);
-        a = std::move(b);
-        b = std::move(r);
-    }
     BigInt g;
-    g.mag = std::move(a);
+    g.mag = gcdMag(x.mag, y.mag);
     return g;
 }
 
@@ -532,15 +759,28 @@ BigInt ISqrt(const BigInt& x)
     if (x.mag.empty()) return BigInt();
     if (x.mag.size() == 1 && x.mag[0] < 2) return BigInt(1);   // sqrt(1) = 1
 
-    // Newton's method from above. The start 10^ceil(digits/2) is >= sqrt(x) and
-    // within a factor of ~10 of it, so only O(log digits) iterations are needed.
-    const std::size_t k = (IntegerLength(x) + 1) / 2;
-    BigInt x0;
-    x0.mag.assign(k / 9, 0);
-    std::uint32_t top = 1;
-    for (std::size_t i = 0; i < k % 9; ++i) top *= 10;
-    x0.mag.push_back(top);
+    BigInt x0;   // a starting value that is >= sqrt(x)
+    if (x.mag.size() > 8)
+    {
+        // Precision doubling: the root of the top part of x, shifted back, is already correct
+        // to about half of the digits and is guaranteed to lie above sqrt(x).
+        const std::size_t k = x.mag.size() / 4;
+        BigInt hi;
+        hi.mag.assign(x.mag.begin() + 2 * k, x.mag.end());   // x / BASE^(2k)
+        x0 = ISqrt(hi) + 1;                                  // > sqrt(hi)
+        x0.mag.insert(x0.mag.begin(), k, 0u);                // * BASE^k, hence > sqrt(x)
+    }
+    else
+    {
+        // 10^ceil(digits/2) is >= sqrt(x) and within a factor of ~10 of it.
+        const std::size_t k = (IntegerLength(x) + 1) / 2;
+        x0.mag.assign(k / 9, 0);
+        std::uint32_t top = 1;
+        for (std::size_t i = 0; i < k % 9; ++i) top *= 10;
+        x0.mag.push_back(top);
+    }
 
+    // Newton's method from above.
     while (true)
     {
         BigInt x1 = x0 + x / x0;
@@ -576,12 +816,20 @@ BigInt Binomial(const int n, int k)
     if (n < 0 || k < 0 || k > n) return BigInt();
     if (k > n - k) k = n - k;
     BigInt r(1);
-    for (int i = 1; i <= k; ++i)
+    if (k == 0) return r;
+
+    if (k <= 64 || static_cast<unsigned long long>(k) * static_cast<unsigned long long>(k) <= 2ull * static_cast<unsigned long long>(n))
     {
-        // C(n-k+i, i) = C(n-k+i-1, i-1) * (n-k+i) / i  (the division is exact)
-        mulSmallInPlace(r.mag, static_cast<std::uint32_t>(n - k + i));
-        divSmallInPlace(r.mag, static_cast<std::uint32_t>(i));
+        // Few factors: the multiplicative formula is cheapest.
+        for (int i = 1; i <= k; ++i)
+        {
+            // C(n-k+i, i) = C(n-k+i-1, i-1) * (n-k+i) / i  (the division is exact)
+            mulSmallInPlace(r.mag, static_cast<std::uint32_t>(n - k + i));
+            divSmallInPlace(r.mag, static_cast<std::uint32_t>(i));
+        }
+        return r;
     }
+    r.mag = binomialBySieve(static_cast<std::size_t>(n), static_cast<std::size_t>(k));
     return r;
 }
 
@@ -598,11 +846,83 @@ std::size_t IntegerLength(const BigInt& x)
 
 std::string Approx(const BigInt& x, const std::size_t n)
 {
-    const std::string v = x.get_value();
-    std::string d = v.substr(0, std::clamp<std::size_t>(n, 1, v.size()));   // truncates, does not round
-    if (d != "0") d.erase(d.find_last_not_of('0') + 1);
-    if (d.length() > 1) d.insert(1, 1, '.');
-    return (x.sign ? "-" : "") + d + " x 10 ^ " + std::to_string(v.size() - 1);
+    // n significant digits, rounded half up.
+    const std::size_t keep = std::max<std::size_t>(n, 1);
+    const std::size_t len = IntegerLength(x);
+    long long exponent = static_cast<long long>(len) - 1;
+    std::string d;
+    if (keep >= len) d = x.get_value();
+    else
+    {
+        d = topDigits(x.mag, keep + 1);
+        if (roundDigits(d, keep)) ++exponent;
+    }
+    return formatSci(x.sign, std::move(d), exponent);
+}
+
+bool IsPrime(const BigInt& n)
+{
+    static const int primes[] = { 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41,
+                                  43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97 };
+    if (n.get_sign() || n < BigInt(2)) return false;
+    for (const int p : primes)
+    {
+        if (n == BigInt(p)) return true;
+        if ((n % BigInt(p)).is_zero()) return false;
+    }
+    if (n < BigInt(10201)) return true;   // no prime factor <= 97 and n < 101^2
+
+    const BigInt one(1), nm1 = n - one;
+    BigInt d = nm1;
+    unsigned s = 0;
+    while (EvenQ(d)) { d /= BigInt(2); ++s; }
+
+    // The first 13 prime bases are deterministic below 3317044064679887385961981.
+    static const BigInt deterministicBound("3317044064679887385961981");
+    const int rounds = n < deterministicBound ? 13 : 25;
+    for (int i = 0; i < rounds; ++i)
+    {
+        BigInt x = PowMod(BigInt(primes[i]), d, n);
+        if (x == one || x == nm1) continue;
+        bool composite = true;
+        for (unsigned r = 1; r < s; ++r)
+        {
+            x = (x * x) % n;
+            if (x == nm1) { composite = false; break; }
+        }
+        if (composite) return false;
+    }
+    return true;
+}
+
+ExtendedGCDResult ExtendedGCD(const BigInt& a, const BigInt& b)
+{
+    // Euclid on |a| and |b| while tracking the coefficients, signs are restored at the end.
+    BigInt oldR = Abs(a), r = Abs(b);
+    BigInt oldS(1), s(0), oldT(0), t(1);
+    while (!r.is_zero())
+    {
+        std::pair<BigInt, BigInt> qr = DivMod(oldR, r);
+        oldR = std::move(r);
+        r = std::move(qr.second);
+        BigInt ns = oldS - qr.first * s;
+        oldS = std::move(s);
+        s = std::move(ns);
+        BigInt nt = oldT - qr.first * t;
+        oldT = std::move(t);
+        t = std::move(nt);
+    }
+    if (a.get_sign()) oldS = -oldS;
+    if (b.get_sign()) oldT = -oldT;
+    return { std::move(oldR), std::move(oldS), std::move(oldT) };
+}
+
+BigInt ModInverse(const BigInt& a, const BigInt& m)
+{
+    if (m.is_zero() || m.get_sign()) throw std::domain_error("Modulus must be a positive integer");
+    ExtendedGCDResult e = ExtendedGCD(Mod(a, m), m);
+    if (e.g != BigInt(1)) throw std::domain_error("Value is not invertible modulo m");
+    return Mod(e.x, m);
 }
 
 // --------------------------------------------------------------- BigFrac ----
@@ -625,7 +945,7 @@ const BigInt& BigFrac::get_denominator() const { return denom; }
 
 std::ostream& operator<<(std::ostream& out, const BigFrac& x)
 {
-    return out << (x.num.to_string() + " / " + x.denom.to_string());
+    return out << x.to_string();
 }
 
 BigFrac& BigFrac::operator+=(const BigFrac& x) { *this = *this + x; return *this; }
@@ -719,24 +1039,70 @@ BigFrac Harmonic(const int n)
     return BigFrac(p, q);
 }
 
-std::string Approx(const BigFrac& x)
+bool BigFrac::is_integer() const { return denom == BigInt(1); }
+
+std::string BigFrac::to_string() const
 {
-    if (x.num.is_zero()) return "0";
-    const std::string sn = x.num.get_value(), sd = x.denom.get_value();
-    long long exponent = static_cast<long long>(sn.size()) - static_cast<long long>(sd.size());
+    return is_integer() ? num.to_string() : num.to_string() + " / " + denom.to_string();
+}
 
-    // Leading 17 digits of each part give a mantissa accurate to double precision.
-    std::string a = sn.substr(0, 17), b = sd.substr(0, 17);
-    a.insert(1, 1, '.');
-    b.insert(1, 1, '.');
-    double m = std::stod(a) / std::stod(b);   // in (0.1, 10)
-    if (m < 1.0) { m *= 10.0; --exponent; }
+double BigFrac::to_double() const
+{
+    if (num.is_zero()) return 0.0;
+    long long shiftN = 0, shiftD = 0;
+    const double a = leadingDouble(num.get_value(), shiftN);
+    const double b = leadingDouble(denom.get_value(), shiftD);
+    const double r = scale10(a / b, shiftN - shiftD);
+    return num.get_sign() ? -r : r;
+}
 
-    std::ostringstream ss;
-    ss.precision(16);
-    ss << m;
-    std::string ms = ss.str();
-    if (ms == "10") { ms = "1"; ++exponent; }   // mantissa rounded up to 10
+BigInt Floor(const BigFrac& x)
+{
+    std::pair<BigInt, BigInt> qr = DivMod(x.get_numerator(), x.get_denominator());
+    if (qr.second.get_sign()) --qr.first;   // a negative remainder only occurs for negative numerators
+    return qr.first;
+}
 
-    return (x.num.get_sign() ? "-" : "") + ms + " x 10 ^ " + std::to_string(exponent);
+BigInt Ceiling(const BigFrac& x)
+{
+    std::pair<BigInt, BigInt> qr = DivMod(x.get_numerator(), x.get_denominator());
+    if (!qr.second.is_zero() && !qr.second.get_sign()) ++qr.first;
+    return qr.first;
+}
+
+BigInt Truncate(const BigFrac& x)
+{
+    return x.get_numerator() / x.get_denominator();
+}
+
+BigInt Round(const BigFrac& x)
+{
+    const BigInt& d = x.get_denominator();
+    std::pair<BigInt, BigInt> qr = DivMod(x.get_numerator(), d);
+    BigInt fl = std::move(qr.first), r = std::move(qr.second);
+    if (r.get_sign()) { --fl; r += d; }   // now 0 <= r < d and x = fl + r/d
+    const BigInt twice = r + r;
+    if (twice > d || (twice == d && OddQ(fl))) ++fl;
+    return fl;
+}
+
+std::string Approx(const BigFrac& x, const std::size_t digits)
+{
+    const BigInt& n = x.get_numerator();
+    const BigInt& d = x.get_denominator();
+    if (n.is_zero()) return "0";
+
+    const std::size_t keep = std::max<std::size_t>(digits, 1);
+    // |x| lies in (10^(e0-1), 10^(e0+1)), so scaling by 10^s gives an integer quotient
+    // with keep+1 or keep+2 digits; the digit after the kept ones decides the rounding.
+    const long long e0 = static_cast<long long>(IntegerLength(n)) - static_cast<long long>(IntegerLength(d));
+    const long long s = static_cast<long long>(keep) + 1 - e0;
+    BigInt top = Abs(n), bottom = d;
+    if (s >= 0) top *= pow10Big(static_cast<std::size_t>(s));
+    else bottom *= pow10Big(static_cast<std::size_t>(-s));
+
+    std::string digitsStr = (top / bottom).get_value();
+    long long exponent = static_cast<long long>(digitsStr.size()) - 1 - s;
+    if (roundDigits(digitsStr, keep)) ++exponent;
+    return formatSci(n.get_sign(), std::move(digitsStr), exponent);
 }
