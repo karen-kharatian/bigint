@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -48,6 +49,8 @@ private:
     void set_u64(unsigned long long, bool);
     void add_signed(const BigInt&, bool);
     static int compare(const BigInt&, const BigInt&);
+    bool magnitude_u64(unsigned long long&) const;   // false if |value| does not fit
+    [[noreturn]] static void throw_overflow();
 public:
     BigInt() = default;
     explicit BigInt(const std::string&);
@@ -85,6 +88,40 @@ public:
     std::string get_value() const;   // decimal digits of the magnitude (no sign)
     std::string to_string() const;   // decimal digits with a leading '-' if negative
     bool get_sign() const;
+
+    // Explicit conversions. Integer conversions throw std::overflow_error when the value
+    // does not fit (use fits<T>() to check first). to_double() is approximate (a few ulps)
+    // and returns +-infinity when the magnitude is too large for a double.
+    template <class T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>, int> = 0>
+    bool fits() const
+    {
+        unsigned long long m = 0;
+        if (!magnitude_u64(m)) return false;
+        if (sign)
+        {
+            if constexpr (std::is_signed_v<T>)
+                return m - 1 <= static_cast<unsigned long long>(std::numeric_limits<T>::max());
+            else
+                return false;
+        }
+        return m <= static_cast<unsigned long long>(std::numeric_limits<T>::max());
+    }
+
+    template <class T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>, int> = 0>
+    explicit operator T() const
+    {
+        if (!fits<T>()) throw_overflow();
+        unsigned long long m = 0;
+        magnitude_u64(m);
+        if constexpr (std::is_signed_v<T>)
+        {
+            if (sign) return static_cast<T>(-static_cast<T>(m - 1) - 1);   // exact even for the minimum value
+        }
+        return static_cast<T>(m);
+    }
+
+    double to_double() const;
+    explicit operator double() const { return to_double(); }
 
     friend std::ostream& operator<<(std::ostream&, const BigInt&);
     friend std::istream& operator>>(std::istream&, BigInt&);
@@ -155,9 +192,31 @@ BigInt Mod(const BigInt&, const BigInt&);
 // (base ^ exp) mod m, with exp >= 0 and m > 0.
 BigInt PowMod(const BigInt&, const BigInt&, const BigInt&);
 
+// Miller-Rabin primality test built on PowMod. Returns false for n < 2.
+// Deterministic for n < 3.3 * 10^24 (first 13 prime bases); above that it uses the first
+// 25 prime bases: a composite number can only pass if it was specially constructed to fool them.
+bool IsPrime(const BigInt&);
+
+// g = gcd(|a|, |b|) >= 0 together with Bezout coefficients: a*x + b*y == g.
+struct ExtendedGCDResult
+{
+    BigInt g, x, y;
+};
+ExtendedGCDResult ExtendedGCD(const BigInt&, const BigInt&);
+
+// The x in [0, m) with a*x == 1 (mod m), m > 0. Throws std::domain_error if gcd(a, m) != 1.
+BigInt ModInverse(const BigInt&, const BigInt&);
+
 // User-defined literals: 123456789012345678901234567890_bi  and  "-123"_bi
 BigInt operator""_bi(const char*);
 BigInt operator""_bi(const char*, std::size_t);
+
+namespace bigint_detail
+{
+    // Types that may be mixed with BigFrac in arithmetic and comparisons.
+    template <class T>
+    inline constexpr bool is_mixed_v = (std::is_integral_v<T> && !std::is_same_v<T, bool>) || std::is_same_v<T, BigInt>;
+}
 
 class BigFrac
 {
@@ -177,6 +236,11 @@ public:
     const BigInt& get_numerator() const;
     const BigInt& get_denominator() const;
 
+    bool is_integer() const;
+    std::string to_string() const;   // "n" for integers, otherwise "n / d"
+    double to_double() const;        // approximate (a few ulps), may overflow to +-infinity
+    explicit operator double() const { return to_double(); }
+
     friend std::ostream& operator<<(std::ostream&, const BigFrac&);
 
     BigFrac& operator+=(const BigFrac&);
@@ -184,6 +248,16 @@ public:
     BigFrac& operator*=(const BigFrac&);
     BigFrac& operator/=(const BigFrac&);
     BigFrac& operator^=(int);
+
+    // Mixed forms: x += 1, x *= BigInt(3), ...
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0>
+    BigFrac& operator+=(const T& y) { return *this += BigFrac(BigInt(y)); }
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0>
+    BigFrac& operator-=(const T& y) { return *this -= BigFrac(BigInt(y)); }
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0>
+    BigFrac& operator*=(const T& y) { return *this *= BigFrac(BigInt(y)); }
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0>
+    BigFrac& operator/=(const T& y) { return *this /= BigFrac(BigInt(y)); }
 
     friend BigFrac operator+(const BigFrac&, const BigFrac&);
     friend BigFrac operator-(const BigFrac&, const BigFrac&);
@@ -201,7 +275,6 @@ public:
 
     friend BigFrac Abs(const BigFrac&);
     friend BigFrac Harmonic(int);
-    friend std::string Approx(const BigFrac&);
 };
 
 inline BigFrac Add(const BigFrac& x, const BigFrac& y) { return x + y; }
@@ -218,8 +291,35 @@ inline bool LessQ(const BigFrac& x, const BigFrac& y) { return x < y; }
 inline bool GreaterEqualQ(const BigFrac& x, const BigFrac& y) { return x >= y; }
 inline bool LessEqualQ(const BigFrac& x, const BigFrac& y) { return x <= y; }
 
+// Mixed BigFrac / integer (or BigInt) operators: x + 1, 2 * x, x < BigInt(5), ...
+// Only built-in integers and BigInt take part, so the BigFrac/BigFrac operators stay unambiguous.
+#define BIGFRAC_MIXED_OP(op, result) \
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0> \
+    inline result operator op(const BigFrac& x, const T& y) { return x op BigFrac(BigInt(y)); } \
+    template <class T, std::enable_if_t<bigint_detail::is_mixed_v<T>, int> = 0> \
+    inline result operator op(const T& x, const BigFrac& y) { return BigFrac(BigInt(x)) op y; }
+
+BIGFRAC_MIXED_OP(+, BigFrac)
+BIGFRAC_MIXED_OP(-, BigFrac)
+BIGFRAC_MIXED_OP(*, BigFrac)
+BIGFRAC_MIXED_OP(/, BigFrac)
+BIGFRAC_MIXED_OP(==, bool)
+BIGFRAC_MIXED_OP(!=, bool)
+BIGFRAC_MIXED_OP(<, bool)
+BIGFRAC_MIXED_OP(>, bool)
+BIGFRAC_MIXED_OP(<=, bool)
+BIGFRAC_MIXED_OP(>=, bool)
+
+#undef BIGFRAC_MIXED_OP
+
 BigFrac Abs(const BigFrac&);
 BigFrac Harmonic(int);
 
-std::string Approx(const BigFrac&);
-std::string Approx(const BigFrac&);
+// Integer rounding of a fraction.
+BigInt Floor(const BigFrac&);      // greatest integer <= x
+BigInt Ceiling(const BigFrac&);    // least integer >= x
+BigInt Truncate(const BigFrac&);   // rounds toward zero
+BigInt Round(const BigFrac&);      // nearest integer, ties go to the even one (like Mathematica)
+
+// Scientific notation with `digits` significant digits, correctly rounded (half up).
+std::string Approx(const BigFrac&, std::size_t digits = 16);
