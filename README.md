@@ -20,6 +20,32 @@
 - Minimalistic and easy to integrate, no external dependencies, no global state
 - 60 functions
 
+## Table of Contents
+
+- [Features](#features)
+- [Usage](#usage)
+- [Documentation](#documentation)
+  - [Declaring and Initializing Variables](#declaring-and-initializing-variables)
+  - [Printing and Reading BigInt and BigFrac](#printing-and-reading-bigint-and-bigfrac)
+  - [Getting the values of member variables](#getting-the-values-of-member-variables)
+    - [Example](#example)
+  - [Converting to built-in types](#converting-to-built-in-types)
+  - [Overloaded operators for basic operations](#overloaded-operators-for-basic-operations)
+    - [Things to know](#things-to-know)
+  - [BigInt Functions](#bigint-functions)
+    - [Basic operations](#basic-operations): [Add](#add-) · [Subtract](#subtract--) · [Minus](#minus--) · [Multiply](#multiply-) · [Divide](#divide-) · [Remainder](#remainder-) · [Pow](#pow-)
+    - [Division helpers](#division-helpers): [DivMod](#divmod) · [Mod](#mod) · [PowMod](#powmod)
+    - [Advanced operations](#advanced-operations): [Abs](#abs) · [Factorial](#factorial) · [GCD](#gcd) · [LCM](#lcm) · [ISqrt](#isqrt) · [Fibonacci](#fibonacci) · [Binomial](#binomial) · [EvenQ](#evenq) · [OddQ](#oddq) · [IntegerLength](#integerlength) · [Approx](#approx)
+    - [Number theory](#number-theory): [IsPrime](#isprime) · [ExtendedGCD](#extendedgcd) · [ModInverse](#modinverse)
+    - [Comparison of numbers](#comparison-of-numbers): [EqualQ](#equalq-) · [NotEqualQ](#notequalq-) · [GreaterQ](#greaterq-) · [LessQ](#lessq-) · [GreaterEqualQ](#greaterequalq-) · [LessEqualQ](#lessequalq-)
+  - [BigFrac Functions](#bigfrac-functions)
+    - [Basic operations](#basic-operations-1): [Add](#add--1) · [Subtract](#subtract---1) · [Minus](#minus---1) · [Multiply](#multiply--1) · [Divide](#divide--1) · [Pow](#pow--1)
+    - [Advanced operations](#advanced-operations-1): [Abs](#abs-1) · [Harmonic](#harmonic) · [Floor](#floor) · [Ceiling](#ceiling) · [Truncate](#truncate) · [Round](#round) · [Approx](#approx-1)
+    - [Comparison of fractions](#comparison-of-fractions): [EqualQ](#equalq--1) · [NotEqualQ](#notequalq--1) · [GreaterQ](#greaterq--1) · [LessQ](#lessq--1) · [GreaterEqualQ](#greaterequalq--1) · [LessEqualQ](#lessequalq--1)
+  - [Error Handling](#error-handling)
+  - [Performance](#performance)
+- [License](#license)
+
 ## Usage
 Copy `bigint.h` and `bigint.cpp` into your project, include the header and compile both files with a C++17 (or newer) compiler.
 
@@ -626,7 +652,7 @@ int main()
 | `IsPrime` | trial division by small primes, then Miller-Rabin on top of `PowMod` |
 | `Approx` | exact integer scaling and one division; only the leading digits are formatted |
 
-Division is quadratic and multiplication is Karatsuba, so operations on numbers with many hundreds of thousands of digits can take seconds. 
+Division is quadratic and multiplication is Karatsuba, so operations on numbers with many hundreds of thousands of digits can take seconds.
 
 Larger divisions dominate the cost of `ISqrt`, so very large square roots remain the slowest operation. Objects share no global state, so independent objects can be used from different threads.
 
